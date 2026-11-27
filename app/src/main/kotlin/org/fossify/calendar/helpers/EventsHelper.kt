@@ -14,7 +14,9 @@ import org.fossify.calendar.extensions.completedTasksDB
 import org.fossify.calendar.extensions.config
 import org.fossify.calendar.extensions.eventsDB
 import org.fossify.calendar.extensions.isTsOnProperDay
+import org.fossify.calendar.extensions.isXMonthlyRepetition
 import org.fossify.calendar.extensions.isXWeeklyRepetition
+import org.fossify.calendar.extensions.isXYearlyRepetition
 import org.fossify.calendar.extensions.maybeAdjustRepeatLimitCount
 import org.fossify.calendar.extensions.scheduleNextEventReminder
 import org.fossify.calendar.extensions.seconds
@@ -536,11 +538,12 @@ class EventsHelper(val context: Context) {
             }
 
             it.updateIsPastEvent()
-            val originalEvent = eventsDB.getEventWithId(it.id!!)
-            if (originalEvent != null &&
-                (birthDayEventId != -1L && it.calendarId == birthDayEventId) or
-                (anniversaryEventId != -1L && it.calendarId == anniversaryEventId)
-            ) {
+            val isBirthdayOrAnniversary =
+                (birthDayEventId != -1L && it.calendarId == birthDayEventId) ||
+                    (anniversaryEventId != -1L && it.calendarId == anniversaryEventId)
+            // only birthdays and anniversaries need the original event (for the age), so don't query it for every event
+            val originalEvent = if (isBirthdayOrAnniversary) eventsDB.getEventWithId(it.id!!) else null
+            if (originalEvent != null) {
                 val eventStartDate = Formatter.getDateFromTS(it.startTS)
                 val originalEventStartDate = Formatter.getDateFromTS(originalEvent.startTS)
                 if (it.hasMissingYear().not()) {
@@ -708,6 +711,7 @@ class EventsHelper(val context: Context) {
     ): ArrayList<Event> {
         val original = event.copy()
         val events = ArrayList<Event>()
+        skipOccurrencesBefore(fromTS, event)
         while (event.startTS <= toTS && (event.repeatLimit == 0L || event.repeatLimit >= event.startTS)) {
             if (event.endTS >= fromTS) {
                 if (event.repeatInterval.isXWeeklyRepetition()) {
@@ -755,6 +759,47 @@ class EventsHelper(val context: Context) {
             event.addIntervalTime(original)
         }
         return events
+    }
+
+    /**
+     * Moves a repeating event forward by whole repetition periods so that the loops above don't have to step through
+     * every occurrence since the event was created. Daily and weekly events step one day at a time, so an old weekly
+     * event otherwise costs thousands of iterations on every view.
+     *
+     * Only whole periods are skipped (weekday and week of the cycle stay the same), and only occurrences that end
+     * at least two days before [fromTS], so nothing that would have been shown is skipped.
+     */
+    private fun skipOccurrencesBefore(fromTS: Long, event: Event) {
+        val interval = event.repeatInterval
+        val periodSeconds = when {
+            interval == DAY -> DAY.toLong()
+            interval.isXWeeklyRepetition() -> interval.toLong()
+            interval.isXMonthlyRepetition() || interval.isXYearlyRepetition() -> return // few iterations anyway
+            interval > 0 -> interval.toLong()
+            else -> return
+        }
+
+        val margin = 2L * DAY
+        val periods = (fromTS - margin - event.endTS) / periodSeconds
+        if (periods <= 1 || periods * periodSeconds > Int.MAX_VALUE) {
+            return
+        }
+
+        val duration = event.endTS - event.startTS
+        val oldStart = Formatter.getDateTimeFromTS(event.startTS)
+        val newStart = when {
+            interval == DAY -> oldStart.plusDays(periods.toInt()) // keeps the local time over DST changes
+            interval.isXWeeklyRepetition() -> oldStart.plusWeeks((periods * (interval / WEEK)).toInt())
+            else -> oldStart.plusSeconds((periods * interval).toInt())
+        }.seconds()
+
+        // until-date repetitions stop at repeatLimit; past it there's nothing left to show
+        if (event.repeatLimit > 0L && newStart > event.repeatLimit) {
+            return
+        }
+
+        event.startTS = newStart
+        event.endTS = newStart + duration
     }
 
     fun updateIsTaskCompleted(event: Event) {

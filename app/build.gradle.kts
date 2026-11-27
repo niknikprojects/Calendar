@@ -73,6 +73,10 @@ android {
             applicationIdSuffix = ".debug"
         }
         release {
+            // Fork build: install next to the Fossify release instead of over it (different signature).
+            // Fossify Commons only strips ".debug" when it builds the launcher icon class names, so another
+            // suffix would break the launcher icon.
+            applicationIdSuffix = ".debug"
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
